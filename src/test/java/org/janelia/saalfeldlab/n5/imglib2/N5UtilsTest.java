@@ -13,6 +13,7 @@ import java.util.Random;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -32,6 +33,7 @@ import org.janelia.saalfeldlab.n5.N5Writer;
 import org.janelia.saalfeldlab.n5.RawCompression;
 import org.janelia.saalfeldlab.n5.ShortArrayDataBlock;
 import org.janelia.saalfeldlab.n5.zarr.N5ZarrWriter;
+import org.janelia.saalfeldlab.n5.zarr.v3.ZarrV3DatasetAttributes;
 import org.janelia.saalfeldlab.n5.zarr.v3.ZarrV3KeyValueWriter;
 import org.janelia.saalfeldlab.n5.codec.DataCodecInfo;
 import org.janelia.saalfeldlab.n5.codec.N5BlockCodecInfo;
@@ -43,6 +45,7 @@ import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
+import org.junit.Ignore;
 import org.junit.Test;
 
 import net.imglib2.Cursor;
@@ -256,6 +259,240 @@ public class N5UtilsTest {
 	}
 
 	/**
+	 * saveRegion into a sharded dataset, where the chunk size differs from the
+	 * block (shard) size: first the whole image, then a region that is not
+	 * aligned to chunks or shards. Checks that the region holds the new values
+	 * and that everything else is untouched, single- and multi-threaded.
+	 */
+	@Test
+	public void testSaveRegionSharded() throws IOException, InterruptedException, ExecutionException {
+
+		final File zarrDir = Files.createTempDirectory("n5utils-zarr3-sharded-test-").toFile();
+		zarrDir.deleteOnExit();
+
+		try (final N5Writer zarr = new ZarrV3KeyValueWriter(
+				new FileSystemKeyValueAccess(), zarrDir.getAbsolutePath() + "/sharded.zarr", new GsonBuilder(), false)) {
+
+			final ExecutorService exec = Executors.newFixedThreadPool(4);
+			try {
+				assertSaveRegionSharded(zarr, "/serial", (img, dataset) -> N5Utils.saveRegion(img, zarr, dataset));
+				assertSaveRegionSharded(zarr, "/parallel", (img, dataset) -> {
+					try {
+						N5Utils.saveRegion(img, zarr, dataset, exec);
+					} catch (InterruptedException | ExecutionException e) {
+						throw new RuntimeException(e);
+					}
+				});
+			} finally {
+				exec.shutdown();
+			}
+			zarr.remove();
+		}
+	}
+
+	private static void assertSaveRegionSharded(
+			final N5Writer writer,
+			final String dataset,
+			final BiConsumer<RandomAccessibleInterval<UnsignedShortType>, String> saveRegion) {
+
+		// dimensions are {20, 28, 36}, shards {10, 14, 18}, chunks {5, 7, 9}
+		writer.createDataset(dataset, ZarrV3DatasetAttributes.builder(dimensions, DataType.UINT16)
+				.blockSize(shardSize)
+				.chunkSize(blockSize)
+				.build());
+
+		// the whole image
+		final short[] background = new short[(int)Intervals.numElements(dimensions)];
+		for (int i = 0; i < background.length; ++i)
+			background[i] = (short)(i % 1000 + 1); // never 0 (the fill value), so lost data is detectable
+		final ArrayImg<UnsignedShortType, ShortArray> img = ArrayImgs.unsignedShorts(background, dimensions);
+		saveRegion.accept(img, dataset);
+		assertRegionSaved(writer, dataset, img, new FinalInterval(dimensions), -1);
+
+		// a region inside the dataset, not aligned to chunks or shards,
+		// that spans several of both
+		final long[] regionMin = new long[]{3, 5, 8};
+		final long[] regionSize = new long[]{13, 16, 20};
+		final int regionValue = 1234;
+		final ArrayImg<UnsignedShortType, ShortArray> region = ArrayImgs.unsignedShorts(regionSize);
+		region.forEach(t -> t.set(regionValue));
+		saveRegion.accept(Views.translate(region, regionMin), dataset);
+		assertRegionSaved(writer, dataset, img, Intervals.translate(new FinalInterval(regionSize), regionMin), regionValue);
+	}
+
+	/**
+	 * Asserts that the dataset has the dimensions of {@code img}, holds
+	 * {@code regionValue} inside {@code regionInterval}, and {@code img}
+	 * everywhere else. A negative {@code regionValue} means the region holds
+	 * {@code img} too.
+	 */
+	private static void assertRegionSaved(
+			final N5Reader reader,
+			final String dataset,
+			final RandomAccessibleInterval<UnsignedShortType> img,
+			final Interval regionInterval,
+			final int regionValue) {
+
+		final RandomAccessibleInterval<UnsignedShortType> loaded = N5Utils.open(reader, dataset);
+		Assert.assertArrayEquals("dimensions", img.dimensionsAsLongArray(), loaded.dimensionsAsLongArray());
+
+		final Cursor<Pair<UnsignedShortType, UnsignedShortType>> c = Views
+				.flatIterable(Views.interval(Views.pair(img, loaded), img)).localizingCursor();
+		while (c.hasNext()) {
+			final Pair<UnsignedShortType, UnsignedShortType> pair = c.next();
+			final int expected = regionValue >= 0 && Intervals.contains(regionInterval, c)
+					? regionValue
+					: pair.getA().get();
+			Assert.assertEquals(
+					"value at " + Arrays.toString(c.positionAsLongArray()),
+					expected,
+					pair.getB().get());
+		}
+	}
+
+	/**
+	 * Dimensions that are not multiples of the chunk size {@link #blockSize}, so
+	 * each edge shard holds both full and cropped chunks: shard [1, 1, 1] covers
+	 * 10..19, 14..27, 18..35, and its chunks are {5, 7, 9} at the low positions
+	 * and cropped to {3, 5, 7} at the dataset border.
+	 */
+	private static final long[] CROPPED_DIMENSIONS = new long[]{18, 26, 34};
+
+	/**
+	 * saveBlock into a sharded n5 dataset with {@link #CROPPED_DIMENSIONS}.
+	 * <p>
+	 * The chunk supplier fills one {@code currentChunkSize} array for every
+	 * chunk and creates each DataBlock with it, and a DataBlock keeps the array
+	 * it is given. If a chunk's size is read only after the supplier has made
+	 * the next chunk, it is the next chunk's size. The n5 block codec reads it
+	 * when the shard is written, and stores cropped chunks as they are, so this
+	 * checks the size of every chunk read back, and every value.
+	 */
+	@Test
+	@Ignore("Writing sharded data with the n5 format is not supported.")
+	public void testSaveBlockShardedChunkSizesN5() throws InterruptedException, ExecutionException {
+
+		assertSaveBlockShardedChunks(n5, "/test/group/shardedChunkSizes",
+				shardedDatasetAttributes(CROPPED_DIMENSIONS), true);
+	}
+
+	/**
+	 * saveBlock into a sharded Zarr v3 dataset with {@link #CROPPED_DIMENSIONS}.
+	 * <p>
+	 * Zarr pads cropped chunks to the full chunk size, as soon as each chunk is
+	 * encoded, and stores no chunk size, so this checks only the values. It
+	 * can't catch the shared size array that
+	 * {@link #testSaveBlockShardedChunkSizesN5()} checks for.
+	 */
+	@Test
+	public void testSaveBlockShardedChunkSizesZarr3() throws IOException, InterruptedException, ExecutionException {
+
+		final File zarrDir = Files.createTempDirectory("n5utils-zarr3-chunk-sizes-test-").toFile();
+		zarrDir.deleteOnExit();
+
+		try (final N5Writer zarr = new ZarrV3KeyValueWriter(
+				new FileSystemKeyValueAccess(), zarrDir.getAbsolutePath() + "/chunkSizes.zarr", new GsonBuilder(), false)) {
+
+			assertSaveBlockShardedChunks(zarr, "/chunkSizes",
+					ZarrV3DatasetAttributes.builder(CROPPED_DIMENSIONS, DataType.UINT16)
+							.blockSize(shardSize)
+							.chunkSize(blockSize)
+							.build(),
+					false);
+			zarr.remove();
+		}
+	}
+
+	/**
+	 * Saves an image of size {@link #CROPPED_DIMENSIONS} with saveBlock, once
+	 * single- and once multi-threaded, each into a new dataset with
+	 * {@code attributes}, and checks every chunk and every value read back.
+	 *
+	 * @param checkSize
+	 *            whether to check the stored size of each chunk; only possible
+	 *            for formats that don't pad cropped chunks
+	 */
+	private static void assertSaveBlockShardedChunks(
+			final N5Writer writer,
+			final String datasetPrefix,
+			final DatasetAttributes attributes,
+			final boolean checkSize) throws InterruptedException, ExecutionException {
+
+		final short[] values = new short[(int)Intervals.numElements(CROPPED_DIMENSIONS)];
+		for (int i = 0; i < values.length; ++i)
+			values[i] = (short)(i % 1000 + 1); // never 0 (the fill value)
+		final ArrayImg<UnsignedShortType, ShortArray> img = ArrayImgs.unsignedShorts(values, CROPPED_DIMENSIONS);
+
+		final ExecutorService exec = Executors.newFixedThreadPool(4);
+		try {
+			for (final boolean parallel : new boolean[]{false, true}) {
+				final String dataset = datasetPrefix + "-" + (parallel ? "parallel" : "serial");
+				writer.remove(dataset);
+				saveBlockSharded(writer, dataset, attributes, img, parallel ? exec : null);
+				assertChunks(writer, dataset, attributes, img, checkSize);
+				assertRegionSaved(writer, dataset, img, new FinalInterval(CROPPED_DIMENSIONS), -1);
+			}
+		} finally {
+			exec.shutdown();
+		}
+	}
+
+	private static void saveBlockSharded(
+			final N5Writer writer,
+			final String dataset,
+			final DatasetAttributes attributes,
+			final RandomAccessibleInterval<UnsignedShortType> img,
+			final ExecutorService exec) throws InterruptedException, ExecutionException {
+
+		writer.createDataset(dataset, attributes);
+		if (exec == null)
+			N5Utils.saveBlock(img, writer, dataset, attributes);
+		else
+			N5Utils.saveBlock(img, writer, dataset, attributes, new long[img.numDimensions()], exec);
+	}
+
+	/**
+	 * Reads every chunk of {@code dataset} and compares it with the matching
+	 * interval of {@code img}: its values, and if {@code checkSize}, its size,
+	 * which is the interval's size, cropped at the dataset border.
+	 */
+	private static void assertChunks(
+			final N5Reader reader,
+			final String dataset,
+			final DatasetAttributes attributes,
+			final RandomAccessibleInterval<UnsignedShortType> img,
+			final boolean checkSize) {
+
+		final int[] chunkSize = attributes.getChunkSize();
+		final Cursor<Interval> c = new CellGrid(img.dimensionsAsLongArray(), chunkSize).cellIntervals().cursor();
+		final long[] chunkPos = new long[img.numDimensions()];
+		while (c.hasNext()) {
+			final Interval chunkInterval = c.next();
+			c.localize(chunkPos);
+			final String where = "chunk " + Arrays.toString(chunkPos);
+
+			final DataBlock<?> chunk = reader.readChunk(dataset, attributes, chunkPos);
+			assertNotNull(where, chunk);
+
+			// a zarr chunk is padded to chunkSize, an n5 chunk is not
+			final int[] storedSize = chunk.getSize();
+			if (checkSize)
+				Assert.assertArrayEquals(where + " size", Intervals.dimensionsAsIntArray(chunkInterval), storedSize);
+
+			final short[] stored = (short[])chunk.getData();
+			final Cursor<UnsignedShortType> ci = Views.flatIterable(Views.interval(img, chunkInterval)).localizingCursor();
+			while (ci.hasNext()) {
+				final int expected = ci.next().get();
+				// flat index into the stored chunk, which may be larger than the interval
+				int i = 0;
+				for (int d = storedSize.length - 1; d >= 0; --d)
+					i = i * storedSize[d] + (int)(ci.getLongPosition(d) - chunkInterval.min(d));
+				Assert.assertEquals(where + " value at " + Arrays.toString(ci.positionAsLongArray()), expected, stored[i] & 0xffff);
+			}
+		}
+	}
+
+	/**
 	 * Write a region that starts inside the truncated border blocks of an
 	 * existing dataset and extends past its end, then check that the dataset
 	 * grew and that the data outside the region survived.
@@ -343,6 +580,11 @@ public class N5UtilsTest {
 	}
 
 	private DatasetAttributes shardedDatasetAttributes() {
+
+		return shardedDatasetAttributes(dimensions);
+	}
+
+	private static DatasetAttributes shardedDatasetAttributes(final long[] dimensions) {
 
 		final DefaultShardCodecInfo blockCodec = new DefaultShardCodecInfo(
 				blockSize,
