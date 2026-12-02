@@ -1773,7 +1773,7 @@ public class N5Utils {
 				final DatasetAttributes attributes,
 				final RandomAccessibleInterval<T> source) {
 			dataType = attributes.getDataType();
-			chunkSize = attributes.getBlockSize();
+			chunkSize = attributes.getChunkSize();
 			datasetSize = attributes.getDimensions();
 
 			sourceBlocks = PrimitiveBlocks.of(source, OnFallback.ACCEPT);

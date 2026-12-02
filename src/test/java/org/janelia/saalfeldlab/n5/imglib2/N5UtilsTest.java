@@ -13,6 +13,7 @@ import java.util.Random;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -32,6 +33,7 @@ import org.janelia.saalfeldlab.n5.N5Writer;
 import org.janelia.saalfeldlab.n5.RawCompression;
 import org.janelia.saalfeldlab.n5.ShortArrayDataBlock;
 import org.janelia.saalfeldlab.n5.zarr.N5ZarrWriter;
+import org.janelia.saalfeldlab.n5.zarr.v3.ZarrV3DatasetAttributes;
 import org.janelia.saalfeldlab.n5.zarr.v3.ZarrV3KeyValueWriter;
 import org.janelia.saalfeldlab.n5.codec.DataCodecInfo;
 import org.janelia.saalfeldlab.n5.codec.N5BlockCodecInfo;
@@ -43,6 +45,7 @@ import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
+import org.junit.Ignore;
 import org.junit.Test;
 
 import net.imglib2.Cursor;
@@ -252,6 +255,98 @@ public class N5UtilsTest {
 				new FileSystemKeyValueAccess(), path, new GsonBuilder(), false)) {
 			assertSaveRegionPadsAndPreserves(zarr, "/saveRegionPreserve");
 			zarr.remove();
+		}
+	}
+
+	/**
+	 * saveRegion into a sharded dataset, where the chunk size differs from the
+	 * block (shard) size: first the whole image, then a region that is not
+	 * aligned to chunks or shards. Checks that the region holds the new values
+	 * and that everything else is untouched, single- and multi-threaded.
+	 */
+	@Test
+	public void testSaveRegionSharded() throws IOException, InterruptedException, ExecutionException {
+
+		final File zarrDir = Files.createTempDirectory("n5utils-zarr3-sharded-test-").toFile();
+		zarrDir.deleteOnExit();
+
+		try (final N5Writer zarr = new ZarrV3KeyValueWriter(
+				new FileSystemKeyValueAccess(), zarrDir.getAbsolutePath() + "/sharded.zarr", new GsonBuilder(), false)) {
+
+			final ExecutorService exec = Executors.newFixedThreadPool(4);
+			try {
+				assertSaveRegionSharded(zarr, "/serial", (img, dataset) -> N5Utils.saveRegion(img, zarr, dataset));
+				assertSaveRegionSharded(zarr, "/parallel", (img, dataset) -> {
+					try {
+						N5Utils.saveRegion(img, zarr, dataset, exec);
+					} catch (InterruptedException | ExecutionException e) {
+						throw new RuntimeException(e);
+					}
+				});
+			} finally {
+				exec.shutdown();
+			}
+			zarr.remove();
+		}
+	}
+
+	private static void assertSaveRegionSharded(
+			final N5Writer writer,
+			final String dataset,
+			final BiConsumer<RandomAccessibleInterval<UnsignedShortType>, String> saveRegion) {
+
+		// dimensions are {20, 28, 36}, shards {10, 14, 18}, chunks {5, 7, 9}
+		writer.createDataset(dataset, ZarrV3DatasetAttributes.builder(dimensions, DataType.UINT16)
+				.blockSize(shardSize)
+				.chunkSize(blockSize)
+				.build());
+
+		// the whole image
+		final short[] background = new short[(int)Intervals.numElements(dimensions)];
+		for (int i = 0; i < background.length; ++i)
+			background[i] = (short)(i % 1000 + 1); // never 0 (the fill value), so lost data is detectable
+		final ArrayImg<UnsignedShortType, ShortArray> img = ArrayImgs.unsignedShorts(background, dimensions);
+		saveRegion.accept(img, dataset);
+		assertRegionSaved(writer, dataset, img, new FinalInterval(dimensions), -1);
+
+		// a region inside the dataset, not aligned to chunks or shards,
+		// that spans several of both
+		final long[] regionMin = new long[]{3, 5, 8};
+		final long[] regionSize = new long[]{13, 16, 20};
+		final int regionValue = 1234;
+		final ArrayImg<UnsignedShortType, ShortArray> region = ArrayImgs.unsignedShorts(regionSize);
+		region.forEach(t -> t.set(regionValue));
+		saveRegion.accept(Views.translate(region, regionMin), dataset);
+		assertRegionSaved(writer, dataset, img, Intervals.translate(new FinalInterval(regionSize), regionMin), regionValue);
+	}
+
+	/**
+	 * Asserts that the dataset has the dimensions of {@code img}, holds
+	 * {@code regionValue} inside {@code regionInterval}, and {@code img}
+	 * everywhere else. A negative {@code regionValue} means the region holds
+	 * {@code img} too.
+	 */
+	private static void assertRegionSaved(
+			final N5Reader reader,
+			final String dataset,
+			final RandomAccessibleInterval<UnsignedShortType> img,
+			final Interval regionInterval,
+			final int regionValue) {
+
+		final RandomAccessibleInterval<UnsignedShortType> loaded = N5Utils.open(reader, dataset);
+		Assert.assertArrayEquals("dimensions", img.dimensionsAsLongArray(), loaded.dimensionsAsLongArray());
+
+		final Cursor<Pair<UnsignedShortType, UnsignedShortType>> c = Views
+				.flatIterable(Views.interval(Views.pair(img, loaded), img)).localizingCursor();
+		while (c.hasNext()) {
+			final Pair<UnsignedShortType, UnsignedShortType> pair = c.next();
+			final int expected = regionValue >= 0 && Intervals.contains(regionInterval, c)
+					? regionValue
+					: pair.getA().get();
+			Assert.assertEquals(
+					"value at " + Arrays.toString(c.positionAsLongArray()),
+					expected,
+					pair.getB().get());
 		}
 	}
 
