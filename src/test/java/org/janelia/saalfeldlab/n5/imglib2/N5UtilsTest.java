@@ -24,7 +24,7 @@ import org.hamcrest.MatcherAssert;
 import org.janelia.saalfeldlab.n5.DataBlock;
 import org.janelia.saalfeldlab.n5.DataType;
 import org.janelia.saalfeldlab.n5.DatasetAttributes;
-import org.janelia.saalfeldlab.n5.FileSystemKeyValueAccess;
+import org.janelia.saalfeldlab.n5.FileSystemKeyValueRoot;
 import org.janelia.saalfeldlab.n5.GzipCompression;
 import org.janelia.saalfeldlab.n5.N5FSWriter;
 import org.janelia.saalfeldlab.n5.N5Reader;
@@ -249,7 +249,7 @@ public class N5UtilsTest {
 		// zarr v3 has no n5 attribute mapping to vary
 		final String path = zarrDir.getAbsolutePath() + "/v3.zarr";
 		try (final N5Writer zarr = new ZarrV3KeyValueWriter(
-				new FileSystemKeyValueAccess(), path, new GsonBuilder(), false)) {
+				new FileSystemKeyValueRoot(path), new GsonBuilder(), false)) {
 			assertSaveRegionPadsAndPreserves(zarr, "/saveRegionPreserve");
 			zarr.remove();
 		}
