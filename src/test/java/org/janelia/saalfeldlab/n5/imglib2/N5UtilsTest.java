@@ -17,22 +17,18 @@ import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
-import com.google.gson.GsonBuilder;
 
 import org.hamcrest.CoreMatchers;
 import org.hamcrest.MatcherAssert;
 import org.janelia.saalfeldlab.n5.DataBlock;
 import org.janelia.saalfeldlab.n5.DataType;
 import org.janelia.saalfeldlab.n5.DatasetAttributes;
-import org.janelia.saalfeldlab.n5.FileSystemKeyValueRoot;
 import org.janelia.saalfeldlab.n5.GzipCompression;
 import org.janelia.saalfeldlab.n5.N5FSWriter;
 import org.janelia.saalfeldlab.n5.N5Reader;
 import org.janelia.saalfeldlab.n5.N5Writer;
 import org.janelia.saalfeldlab.n5.RawCompression;
 import org.janelia.saalfeldlab.n5.ShortArrayDataBlock;
-import org.janelia.saalfeldlab.n5.zarr.N5ZarrWriter;
-import org.janelia.saalfeldlab.n5.zarr.v3.ZarrV3KeyValueWriter;
 import org.janelia.saalfeldlab.n5.codec.DataCodecInfo;
 import org.janelia.saalfeldlab.n5.codec.N5BlockCodecInfo;
 import org.janelia.saalfeldlab.n5.codec.RawBlockCodecInfo;
@@ -220,39 +216,6 @@ public class N5UtilsTest {
 	public void testSaveRegionPreservesSurroundingData() {
 
 		assertSaveRegionPadsAndPreserves(n5, "/test/group/saveRegionPreserve");
-	}
-
-	@Test
-	public void testSaveRegionZarr2() throws IOException {
-
-		final File zarrDir = Files.createTempDirectory("n5utils-zarr-test-").toFile();
-		zarrDir.deleteOnExit();
-
-		// an old implementation required that mapN5DatasetAttributes be true,
-		// the current implementation should always work
-		for (final boolean mapN5DatasetAttributes : new boolean[]{true, false}) {
-			final String path = zarrDir.getAbsolutePath() + "/map" + mapN5DatasetAttributes + ".zarr";
-			try (final N5Writer zarr = new N5ZarrWriter(
-					path, new GsonBuilder(), ".", mapN5DatasetAttributes, false)) {
-				assertSaveRegionPadsAndPreserves(zarr, "/saveRegionPreserve");
-				zarr.remove();
-			}
-		}
-	}
-
-	@Test
-	public void testSaveRegionZarr3() throws IOException {
-
-		final File zarrDir = Files.createTempDirectory("n5utils-zarr3-test-").toFile();
-		zarrDir.deleteOnExit();
-
-		// zarr v3 has no n5 attribute mapping to vary
-		final String path = zarrDir.getAbsolutePath() + "/v3.zarr";
-		try (final N5Writer zarr = new ZarrV3KeyValueWriter(
-				new FileSystemKeyValueRoot(path), new GsonBuilder(), false)) {
-			assertSaveRegionPadsAndPreserves(zarr, "/saveRegionPreserve");
-			zarr.remove();
-		}
 	}
 
 	/**

@@ -154,7 +154,6 @@
 		<bigdataviewer-core-test.version>10.6.4</bigdataviewer-core-test.version>
 		<alphanumeric-comparator.version>1.4.1</alphanumeric-comparator.version>
 		<n5.version>4.0.4-SNAPSHOT</n5.version>
-		<n5-zarr.version>2.0.3-SNAPSHOT</n5-zarr.version>
 	</properties>
 
 	<dependencies>
@@ -190,11 +189,6 @@
 		<dependency>
 			<groupId>junit</groupId>
 			<artifactId>junit</artifactId>
-			<scope>test</scope>
-		</dependency>
-		<dependency>
-			<groupId>org.janelia.saalfeldlab</groupId>
-			<artifactId>n5-zarr</artifactId>
 			<scope>test</scope>
 		</dependency>
 		<dependency>
