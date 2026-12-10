@@ -11,7 +11,7 @@
 
 	<groupId>org.janelia.saalfeldlab</groupId>
 	<artifactId>n5-imglib2</artifactId>
-	<version>8.0.2-SNAPSHOT</version>
+	<version>8.0.2-alpha-SNAPSHOT</version>
 
 	<name>N5 ImgLib2 Bindings</name>
 	<description>Open N5 datasets as ImgLib2 RandomAccessibles, and write ImgLib2 RandomAccessibles as/ into N5 datasets.</description>
@@ -153,7 +153,8 @@
 
 		<bigdataviewer-core-test.version>10.6.4</bigdataviewer-core-test.version>
 		<alphanumeric-comparator.version>1.4.1</alphanumeric-comparator.version>
-		<n5.version>4.0.4-SNAPSHOT</n5.version>
+
+		<n5.version>4.0.4-alpha</n5.version>
 	</properties>
 
 	<dependencies>
